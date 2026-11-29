@@ -1,6 +1,7 @@
 #include <iostream>
 #include <vector>
 #include "support/LogOnceScope.h"
+#include "support/Exceptions.h"
 #include "json.hpp"
 
 #include <emscripten/emscripten.h>
@@ -2792,26 +2793,50 @@ std::string get_sections_description_conduction(std::string coilString){
 // toroid's wall between contiguous sectors is stored as an angle, and MKF turns it back into the
 // tape thickness it was made from. The web must not convert the stored dimensions itself.
 // Returns the thickness in metres as a JSON number, or "Exception: ..." naming why it cannot.
+// The thickness of an insulation section or layer of a coil, as a JSON number. A coil whose stored layout cannot
+// give it answers {"error": {"code", "message"}}: code is MKF's ErrorCode (e.g. COIL_NOT_PROCESSED for an
+// insulation section with no layers in a layout saved by an older engine), or null for an error that is not an
+// OpenMagnetics exception. The builder decides on the code, never on the message (ABT #2478: a loaded coil whose
+// stored layout MKF calls not processed is wound again). The handlers only copy the reason out; the answer is
+// built after the try/catch (in WASM a handler that does more can compile to a trap, ABT #2542).
+static std::string insulation_thickness_error(const std::optional<std::string> &code, const std::string &message) {
+    return json{{"error", {{"code", code ? json(*code) : json(nullptr)}, {"message", message}}}}.dump();
+}
+
 std::string get_insulation_section_thickness(std::string coilString, std::string sectionName) {
     OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    std::optional<std::string> code;
+    std::string message;
     try {
         OpenMagnetics::Coil coil(json::parse(coilString), false);
         return json(coil.get_insulation_section_thickness(sectionName)).dump();
     }
-    catch (const std::exception &exc) {
-        return "Exception: " + std::string{exc.what()};
+    catch (const OpenMagnetics::OpenMagneticsException &exc) {
+        code = OpenMagnetics::to_string(exc.code());
+        message = exc.what();
     }
+    catch (const std::exception &exc) {
+        message = exc.what();
+    }
+    return insulation_thickness_error(code, message);
 }
 
 std::string get_insulation_layer_thickness(std::string coilString, std::string layerName) {
     OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    std::optional<std::string> code;
+    std::string message;
     try {
         OpenMagnetics::Coil coil(json::parse(coilString), false);
         return json(coil.get_insulation_layer_thickness(layerName)).dump();
     }
-    catch (const std::exception &exc) {
-        return "Exception: " + std::string{exc.what()};
+    catch (const OpenMagnetics::OpenMagneticsException &exc) {
+        code = OpenMagnetics::to_string(exc.code());
+        message = exc.what();
     }
+    catch (const std::exception &exc) {
+        message = exc.what();
+    }
+    return insulation_thickness_error(code, message);
 }
 
 bool are_sections_and_layers_fitting(std::string coilString) {
