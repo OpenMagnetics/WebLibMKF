@@ -5847,7 +5847,7 @@ std::string calculate_advised_wires_with_context(std::string windingString,
                                                  bool useContext) {
     OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
     try {
-        OpenMagnetics::Settings::GetInstance().set_coil_delimit_and_compact(true);
+        WEB_SCOPED_SETTING(coil_delimit_and_compact, true);
         OpenMagnetics::Winding winding(json::parse(windingString));
         OpenMagnetics::WireSolidInsulationRequirements wireSolidInsulationRequirements(json::parse(solidInsulationRequirementsString));
         Section section(json::parse(sectionString));
