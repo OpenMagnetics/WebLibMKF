@@ -24,6 +24,7 @@
 #include "advisers/CoilAdviser.h"
 #include "advisers/CoreAdviser.h"
 #include "advisers/MagneticAdviser.h"
+#include "advisers/Manufacturability.h"  // ABT #2748: the DFM report R1..R22
 #include "advisers/MagneticCombinator.h"  // virtual magnetics: re-wire a real transformer's windings
 #include "support/LibraryContext.h"
 #include "processors/Inputs.h"
@@ -40,6 +41,7 @@
 #include "physical_models/Reluctance.h"
 #include "support/Painter.h"
 #include "support/Utils.h"
+#include "physical_models/WindingLossesModelSets.h"  // ABT #2748: windingLossesModelSet
 #include "processors/Sweeper.h"
 #include "processors/CircuitSimulatorInterface.h"
 #include <magic_enum.hpp>
@@ -5329,6 +5331,408 @@ std::string plot_temperature_field(std::string magneticString, std::string opera
 }
 
 
+// ===================================================================================================
+// ABT #2748 (Design flow P9): MKF capabilities the Build bench and Verify stages show, bound as they are.
+// Nothing here computes: every number and picture is MKF's. Inputs are MAS JSON strings, outputs SVG or
+// JSON strings; an error is returned as "Exception: <reason>", never as a default drawing or value.
+// ===================================================================================================
+
+// An operating point as the web sends it, pre-1.0 MAS spellings migrated (as calculate_dynamic_bh_loop does).
+static OperatingPoint parse_web_operating_point(const std::string& operatingPointString) {
+    auto operatingPointJson = json::parse(operatingPointString);
+    OpenMagnetics::compat::migrate_pre_1_0(operatingPointJson);
+    return OperatingPoint(operatingPointJson);
+}
+
+// F-10-3: the flux density inside the core, cell by cell (MKF CoreMagneticFluxDensity), painted by
+// Painter::paint_core_flux_density. `view` is the name of MKF's CoreFluxDensityView:
+//   "PEAK"                  |B| at the instant the wound column's flux is largest (cells at or above B_sat outlined),
+//   "ALTERNATING_AMPLITUDE" (max - min) / 2 of each cell's B over the period,
+//   "ANIMATION"             |B| at every sample of the period, as an SVG animation,
+//   "VOLUMETRIC_LOSSES"     each cell's core losses [W/m3], its own B(t) priced by MKF's core-loss model.
+// An unknown view throws. Returns the SVG (core only, with its colour bar).
+std::string plot_core_flux_density(std::string magneticString, std::string operatingPointString, std::string viewString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        auto view = magic_enum::enum_cast<OpenMagnetics::CoreFluxDensityView>(viewString);
+        if (!view) {
+            throw std::invalid_argument("plot_core_flux_density: unknown view '" + viewString +
+                                        "', expected PEAK, ALTERNATING_AMPLITUDE, ANIMATION or VOLUMETRIC_LOSSES");
+        }
+        OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
+        auto operatingPoint = parse_web_operating_point(operatingPointString);
+        std::filesystem::path emptyFilepath;
+        OpenMagnetics::Painter painter(emptyFilepath);
+        painter.paint_core_flux_density(magnetic, operatingPoint, view.value());
+        return painter.export_svg();
+    }
+    catch (const std::exception& ex) {
+        return "Exception: " + std::string{ex.what()};
+    }
+    catch (...) {
+        return "Exception: Unknown failure occurred. Possible memory corruption";
+    }
+}
+
+static json bh_loop_to_json(const OpenMagnetics::RoshenDynamicBhLoop& loop) {
+    json result;
+    result["frequency"] = loop.frequency;
+    result["time"] = loop.time;
+    result["magneticFluxDensity"] = loop.magneticFluxDensity;
+    result["magneticFieldStrength"] = loop.magneticFieldStrength;
+    result["hysteresisVolumetricLosses"] = loop.hysteresisVolumetricLosses;
+    result["eddyCurrentVolumetricLosses"] = loop.eddyCurrentVolumetricLosses;
+    result["excessVolumetricLosses"] = loop.excessVolumetricLosses;
+    result["totalVolumetricLosses"] = loop.totalVolumetricLosses;
+    result["magneticFluxDensityDcBias"] = loop.magneticFluxDensityDcBias;
+    result["magneticFieldStrengthDcBias"] = loop.magneticFieldStrengthDcBias;
+    result["hysteresisDcBiasFactor"] = loop.hysteresisDcBiasFactor;
+    return result;
+}
+
+// F-6-33 / F-10-4: everything Painter::paint_bh_loop draws, as data (Painter::calculate_bh_loop_plot): the loop MKF
+// prices for the core (source "CORE", B = flux / Ae) and, for a core with corners, the most loaded corner cell of the
+// flux density map (source "CORNER_CELL"), over the material's static Roshen major loop, at the operating point's
+// ambient temperature. Returns
+//   {materialName, shapeName, frequency, temperature, saturationFluxDensity,
+//    majorLoop: {magneticFieldStrength[], upperMagneticFluxDensity[], lowerMagneticFluxDensity[]},
+//    loops: [{source: "CORE" | "CORNER_CELL", peakIndex, cellIndex (CORNER_CELL only), region,
+//             loop: {as calculate_dynamic_bh_loop}}],
+//    currentWindingName, currentTime[], current[], frameTimes[]}.
+// MKF throws (returned as "Exception: ...") whenever a model cannot give a loop: no Roshen data for the material, a
+// waveform with minor loops, a bias at saturation.
+std::string calculate_bh_loop_plot(std::string magneticString, std::string operatingPointString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
+        auto operatingPoint = parse_web_operating_point(operatingPointString);
+        auto plot = OpenMagnetics::Painter::calculate_bh_loop_plot(magnetic, operatingPoint);
+
+        json result;
+        result["materialName"] = plot.materialName;
+        result["shapeName"] = plot.shapeName;
+        result["frequency"] = plot.frequency;
+        result["temperature"] = plot.temperature;
+        result["saturationFluxDensity"] = plot.saturationFluxDensity;
+        result["majorLoop"] = {{"magneticFieldStrength", plot.majorLoop.magneticFieldStrength},
+                               {"upperMagneticFluxDensity", plot.majorLoop.upperMagneticFluxDensity},
+                               {"lowerMagneticFluxDensity", plot.majorLoop.lowerMagneticFluxDensity}};
+        result["loops"] = json::array();
+        for (const auto& plotLoop : plot.loops) {
+            json loopJson;
+            loopJson["source"] = std::string(magic_enum::enum_name(plotLoop.source));
+            loopJson["peakIndex"] = plotLoop.peakIndex;
+            if (plotLoop.cellIndex) {
+                loopJson["cellIndex"] = plotLoop.cellIndex.value();
+            }
+            loopJson["region"] = plotLoop.region;
+            loopJson["loop"] = bh_loop_to_json(plotLoop.loop);
+            result["loops"].push_back(loopJson);
+        }
+        result["currentWindingName"] = plot.currentWindingName;
+        result["currentTime"] = plot.currentTime;
+        result["current"] = plot.current;
+        result["frameTimes"] = plot.frameTimes;
+        return result.dump();
+    }
+    catch (const std::exception& ex) {
+        return "Exception: " + std::string{ex.what()};
+    }
+    catch (...) {
+        return "Exception: Unknown failure occurred. Possible memory corruption";
+    }
+}
+
+// F-10-4: the B-H graph as MKF paints it (Painter::paint_bh_loop): the loops of calculate_bh_loop_plot, their peak
+// points, the DC point when biased, the B_sat line with each loop's margin and each loop's loss split in the legend.
+std::string plot_bh_loop(std::string magneticString, std::string operatingPointString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
+        auto operatingPoint = parse_web_operating_point(operatingPointString);
+        std::filesystem::path emptyFilepath;
+        OpenMagnetics::Painter painter(emptyFilepath);
+        painter.paint_bh_loop(magnetic, operatingPoint);
+        return painter.export_svg();
+    }
+    catch (const std::exception& ex) {
+        return "Exception: " + std::string{ex.what()};
+    }
+    catch (...) {
+        return "Exception: Unknown failure occurred. Possible memory corruption";
+    }
+}
+
+// F-10-4: the same graph animated over the period (Painter::paint_bh_loop_animation), on the frames and clock of
+// plot_core_flux_density's ANIMATION view, so the two SVGs play in step.
+std::string plot_bh_loop_animation(std::string magneticString, std::string operatingPointString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
+        auto operatingPoint = parse_web_operating_point(operatingPointString);
+        std::filesystem::path emptyFilepath;
+        OpenMagnetics::Painter painter(emptyFilepath);
+        painter.paint_bh_loop_animation(magnetic, operatingPoint);
+        return painter.export_svg();
+    }
+    catch (const std::exception& ex) {
+        return "Exception: " + std::string{ex.what()};
+    }
+    catch (...) {
+        return "Exception: Unknown failure occurred. Possible memory corruption";
+    }
+}
+
+// F-10-4: the first winding's current and every loop's B over one period, with dots stepping through the same frames
+// as plot_bh_loop_animation (Painter::paint_bh_waveform_animation).
+std::string plot_bh_waveform_animation(std::string magneticString, std::string operatingPointString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
+        auto operatingPoint = parse_web_operating_point(operatingPointString);
+        std::filesystem::path emptyFilepath;
+        OpenMagnetics::Painter painter(emptyFilepath);
+        painter.paint_bh_waveform_animation(magnetic, operatingPoint);
+        return painter.export_svg();
+    }
+    catch (const std::exception& ex) {
+        return "Exception: " + std::string{ex.what()};
+    }
+    catch (...) {
+        return "Exception: Unknown failure occurred. Possible memory corruption";
+    }
+}
+
+// F-10-8: the copper problems of the drawn coil as data, the same judgements the Painter paints red (plot_turns
+// draws them since ABT #2303) and analyze_results reports: Coil::judge_copper_overlaps and
+// Coil::judge_turns_outside_window. The coil is wound as plot_turns winds it (wind_coil_for_display). Returns
+//   {copperOverlaps: [{kind: "TURN_TURN" | "LEAD_TURN" | "LEAD_LEAD", first, firstWinding, second, secondWinding,
+//                      overlap [m], tangentLead, region: [[x, y], ...]}],
+//    turnsOutsideWindow: [{turn, winding, windowIndex, overrun [m], side: "OUTER" | "INNER" | "TOP" | "BOTTOM",
+//                          regions: [[[x, y], ...], ...]}],
+//    windingFits: bool}
+// windingFits is false when the wind as described did not fit its window (the reason is MKF's free text: the web
+// gets it from plot_turns' <desc id="om-winding-fit-failure">). The painting of these problems is plot_turns. MKF throws when a turn's outline is unknown
+// (Coil::turn_outlines_unknown_reason) or the bobbin lacks its windows; that is returned as "Exception: ...".
+std::string calculate_fit_problems(std::string magneticString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
+        const auto fitFailure = wind_coil_for_display(magnetic, "calculate_fit_problems");
+        auto& coil = magnetic.get_mutable_coil();
+
+        json result;
+        result["copperOverlaps"] = json::array();
+        for (const auto& overlap : coil.judge_copper_overlaps()) {
+            result["copperOverlaps"].push_back({{"kind", std::string(magic_enum::enum_name(overlap.kind))},
+                                                {"first", overlap.first},
+                                                {"firstWinding", overlap.firstWinding},
+                                                {"second", overlap.second},
+                                                {"secondWinding", overlap.secondWinding},
+                                                {"overlap", overlap.overlap},
+                                                {"tangentLead", overlap.tangentLead},
+                                                {"region", overlap.region}});
+        }
+        result["turnsOutsideWindow"] = json::array();
+        for (const auto& outside : coil.judge_turns_outside_window()) {
+            result["turnsOutsideWindow"].push_back({{"turn", outside.turn},
+                                                    {"winding", outside.winding},
+                                                    {"windowIndex", outside.windowIndex},
+                                                    {"overrun", outside.overrun},
+                                                    {"side", std::string(magic_enum::enum_name(outside.side))},
+                                                    {"regions", outside.regions}});
+        }
+        result["windingFits"] = !fitFailure.has_value();
+        return result.dump();
+    }
+    catch (const std::exception& ex) {
+        return "Exception: " + std::string{ex.what()};
+    }
+    catch (...) {
+        return "Exception: Unknown failure occurred. Possible memory corruption";
+    }
+}
+
+// F-7-23..45: MKF's design-for-manufacturing report, one finding per rule R1..R22 (Manufacturability::calculate_report,
+// the Mas form: R22 reads the MAS outputs and is NOT_EVALUATED without them). The MAS is taken as given; no rule
+// changes the design. Returns MKF's own serialization:
+//   {findings: [{ruleId: "R1".."R22" (the name of MKF's ManufacturabilityRule enum), title,
+//                status: "PASS" | "WARNING" | "FAIL" | "INFORMATIONAL" | "NOT_APPLICABLE" | "NOT_EVALUATED",
+//                message, source, measuredValue?, thresholdValue?, unit?, scope?, reason?}],
+//    numberPass, numberWarnings, numberFails, numberNotEvaluated, numberNotApplicable, numberInformational}
+// `scope` (the part a finding refers to) and `reason` (why NOT_EVALUATED) are MKF's free text, for people only.
+std::string calculate_manufacturability_report(std::string masString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        OpenMagnetics::Mas mas(json::parse(masString));
+        OpenMagnetics::Manufacturability manufacturability;
+        auto report = manufacturability.calculate_report(mas);
+        json result;
+        OpenMagnetics::to_json(result, report);
+        return result.dump();
+    }
+    catch (const std::exception& ex) {
+        return "Exception: " + std::string{ex.what()};
+    }
+    catch (...) {
+        return "Exception: Unknown failure occurred. Possible memory corruption";
+    }
+}
+
+// The thermal network of the magnetic at the operating point, solved with the configuration MagneticSimulator uses
+// for outputs[].temperature (TemperatureConfig::fromSimulatedOutput, as plot_temperature_field builds it).
+static std::unique_ptr<OpenMagnetics::Temperature> solve_web_thermal_network(OpenMagnetics::Magnetic& magnetic, const OperatingPoint& operatingPoint,
+                                                                             const std::string& caller, OpenMagnetics::ThermalResult& thermalResult) {
+    OpenMagnetics::MagneticSimulator magneticSimulator;
+    OpenMagnetics::Mas mas;
+    mas.set_magnetic(magnetic);
+    mas.get_mutable_inputs().set_operating_points({operatingPoint});
+    auto simulatedMas = magneticSimulator.simulate(mas);
+    if (simulatedMas.get_outputs().empty()) {
+        throw std::runtime_error(caller + ": simulation produced no outputs");
+    }
+    auto config = OpenMagnetics::TemperatureConfig::fromSimulatedOutput(operatingPoint, simulatedMas.get_outputs()[0]);
+    auto temperature = std::make_unique<OpenMagnetics::Temperature>(magnetic, config);
+    thermalResult = temperature->calculateTemperatures();
+    return temperature;
+}
+
+// F-10-7: the thermal equivalent circuit MKF solves for the temperature, drawn by
+// Painter::paint_thermal_circuit_schematic (nodes with their temperatures, resistances between them, the losses at the
+// dissipating nodes, the ambient node). The coil is wound as plot_temperature_field winds it; a wind that does not fit
+// throws (there is no coil to build the network of). Returns the SVG.
+std::string plot_thermal_circuit(std::string magneticString, std::string operatingPointString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
+        auto operatingPoint = parse_web_operating_point(operatingPointString);
+        if (auto fitFailure = wind_coil_for_display(magnetic, "plot_thermal_circuit")) {
+            throw std::runtime_error(fitFailure.value());
+        }
+        OpenMagnetics::ThermalResult thermalResult;
+        auto temperature = solve_web_thermal_network(magnetic, operatingPoint, "plot_thermal_circuit", thermalResult);
+        std::filesystem::path emptyFilepath;
+        OpenMagnetics::Painter painter(emptyFilepath);
+        return painter.paint_thermal_circuit_schematic(temperature->getNodes(), temperature->getResistances());
+    }
+    catch (const std::exception& ex) {
+        return "Exception: " + std::string{ex.what()};
+    }
+    catch (...) {
+        return "Exception: Unknown failure occurred. Possible memory corruption";
+    }
+}
+
+// F-10-7: the same network as data. Returns
+//   {converged, iterationsToConverge, maximumTemperature, totalThermalResistance,
+//    nodes: [{index, name, part (MKF ThermalNodePartType name), temperature [C], powerDissipation [W],
+//             physicalCoordinates [m], isFixedTemperature, windingIndex?, turnDescriptionIndex?, coreSegmentIndex?}],
+//    resistances: [{nodeFrom, nodeTo (indexes into nodes), quadrantFrom, quadrantTo (ThermalNodeFace names),
+//                   type (HeatTransferType name), resistance [K/W], area [m2], length [m], thermalConductivity [W/m/K]}]}
+std::string calculate_thermal_circuit(std::string magneticString, std::string operatingPointString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
+        auto operatingPoint = parse_web_operating_point(operatingPointString);
+        if (auto fitFailure = wind_coil_for_display(magnetic, "calculate_thermal_circuit")) {
+            throw std::runtime_error(fitFailure.value());
+        }
+        OpenMagnetics::ThermalResult thermalResult;
+        auto temperature = solve_web_thermal_network(magnetic, operatingPoint, "calculate_thermal_circuit", thermalResult);
+
+        json result;
+        result["converged"] = thermalResult.converged;
+        result["iterationsToConverge"] = thermalResult.iterationsToConverge;
+        result["maximumTemperature"] = thermalResult.maximumTemperature;
+        result["totalThermalResistance"] = thermalResult.totalThermalResistance;
+        result["nodes"] = json::array();
+        const auto& nodes = temperature->getNodes();
+        for (size_t nodeIndex = 0; nodeIndex < nodes.size(); ++nodeIndex) {
+            const auto& node = nodes[nodeIndex];
+            json nodeJson;
+            nodeJson["index"] = nodeIndex;
+            nodeJson["name"] = node.name;
+            nodeJson["part"] = std::string(magic_enum::enum_name(node.part));
+            nodeJson["temperature"] = node.temperature;
+            nodeJson["powerDissipation"] = node.powerDissipation;
+            nodeJson["physicalCoordinates"] = node.physicalCoordinates;
+            nodeJson["isFixedTemperature"] = node.isFixedTemperature;
+            if (node.windingIndex) {
+                nodeJson["windingIndex"] = node.windingIndex.value();
+            }
+            if (node.turnDescriptionIndex) {
+                nodeJson["turnDescriptionIndex"] = node.turnDescriptionIndex.value();
+            }
+            if (node.coreSegmentIndex) {
+                nodeJson["coreSegmentIndex"] = node.coreSegmentIndex.value();
+            }
+            result["nodes"].push_back(nodeJson);
+        }
+        result["resistances"] = json::array();
+        for (const auto& resistance : temperature->getResistances()) {
+            result["resistances"].push_back({{"nodeFrom", resistance.nodeFromId},
+                                             {"nodeTo", resistance.nodeToId},
+                                             {"quadrantFrom", std::string(magic_enum::enum_name(resistance.quadrantFrom))},
+                                             {"quadrantTo", std::string(magic_enum::enum_name(resistance.quadrantTo))},
+                                             {"type", std::string(magic_enum::enum_name(resistance.type))},
+                                             {"resistance", resistance.resistance},
+                                             {"area", resistance.area},
+                                             {"length", resistance.length},
+                                             {"thermalConductivity", resistance.thermalConductivity}});
+        }
+        return result.dump();
+    }
+    catch (const std::exception& ex) {
+        return "Exception: " + std::string{ex.what()};
+    }
+    catch (...) {
+        return "Exception: Unknown failure occurred. Possible memory corruption";
+    }
+}
+
+// F-6-21: the winding-loss model sets for a magnetic, to offer the windingLossesModelSet setting from. Returns
+//   {default: the set MKF uses for this core when none is chosen (get_default_winding_losses_model_set),
+//    applicable: [the WindingLossesModelSets names that apply to it; CUSTOM always does],
+//    sets: [{id, name, description, validation, forDesign, scopes: [WindingLossesModelSetScope names]}] (the registry,
+//           every set but CUSTOM, which means "the individually selected models")}.
+// id/default/applicable are names of MKF's WindingLossesModelSets enum, the values set_settings takes.
+std::string get_winding_losses_model_sets(std::string magneticString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
+        json result;
+        result["default"] = std::string(magic_enum::enum_name(OpenMagnetics::get_default_winding_losses_model_set(magnetic)));
+        result["applicable"] = json::array();
+        for (auto id : OpenMagnetics::get_applicable_winding_losses_model_sets(magnetic)) {
+            result["applicable"].push_back(std::string(magic_enum::enum_name(id)));
+        }
+        result["sets"] = json::array();
+        for (auto id : OpenMagnetics::get_all_winding_losses_model_sets()) {
+            if (id == OpenMagnetics::WindingLossesModelSets::CUSTOM) {
+                continue;  // listed by MKF but not registered: it names the individually selected models
+            }
+            const auto& set = OpenMagnetics::get_winding_losses_model_set(id);
+            json scopes = json::array();
+            for (auto scope : set.scopes) {
+                scopes.push_back(std::string(magic_enum::enum_name(scope)));
+            }
+            result["sets"].push_back({{"id", std::string(magic_enum::enum_name(set.id))},
+                                      {"name", set.name},
+                                      {"description", set.description},
+                                      {"validation", set.validation},
+                                      {"forDesign", set.forDesign},
+                                      {"scopes", scopes}});
+        }
+        return result.dump();
+    }
+    catch (const std::exception& ex) {
+        return "Exception: " + std::string{ex.what()};
+    }
+    catch (...) {
+        return "Exception: Unknown failure occurred. Possible memory corruption";
+    }
+}
+
 std::string set_interlayer_insulation(std::string coilString, double layerThickness){
     OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
     try {
@@ -5526,6 +5930,13 @@ std::string get_settings() {
         settingsJson["coreLossesFluxDensityDistribution"] =
             std::string(magic_enum::enum_name(OpenMagnetics::Settings::GetInstance().get_core_losses_flux_density_distribution()));
 
+        // ABT #2748 (F-6-21): the named winding-loss model set, a WindingLossesModelSets name ("CUSTOM", the default,
+        // means the individually selected models). get_winding_losses_model_sets lists the sets for a magnetic.
+        settingsJson["windingLossesModelSet"] =
+            std::string(magic_enum::enum_name(OpenMagnetics::Settings::GetInstance().get_winding_losses_model_set()));
+        // ABT #2748 (F-7-51): whether the circuit-simulator export carries the core's saturation (flux-linkage curve).
+        settingsJson["circuitSimulatorIncludeSaturation"] = OpenMagnetics::Settings::GetInstance().get_circuit_simulator_include_saturation();
+
         return settingsJson.dump(4);
     }
     catch (const std::exception &exc) {
@@ -5678,6 +6089,18 @@ void set_settings(std::string settingsString) {
                                         "': expected EFFECTIVE_PARAMETERS or DISTRIBUTED");
         }
         OpenMagnetics::Settings::GetInstance().set_core_losses_flux_density_distribution(distribution.value());
+    }
+    // ABT #2748: guarded like the keys above (older settings objects lack them). An unknown set name throws.
+    if (settingsJson.contains("windingLossesModelSet")) {
+        auto name = settingsJson["windingLossesModelSet"].get<std::string>();
+        auto modelSet = magic_enum::enum_cast<OpenMagnetics::WindingLossesModelSets>(name);
+        if (!modelSet) {
+            throw std::invalid_argument("Unknown windingLossesModelSet '" + name + "'");
+        }
+        OpenMagnetics::Settings::GetInstance().set_winding_losses_model_set(modelSet.value());
+    }
+    if (settingsJson.contains("circuitSimulatorIncludeSaturation")) {
+        OpenMagnetics::Settings::GetInstance().set_circuit_simulator_include_saturation(settingsJson["circuitSimulatorIncludeSaturation"].get<bool>());
     }
 }
 void reset_settings(std::string settingsString) {
@@ -6197,6 +6620,17 @@ EMSCRIPTEN_BINDINGS(my_bindings) {
     function("plot_magnetic_field", &plot_magnetic_field);
     function("plot_electric_field", &plot_electric_field);
     function("plot_temperature_field", &plot_temperature_field);
+    // ABT #2748 (Design flow P9)
+    function("plot_core_flux_density", &plot_core_flux_density);
+    function("calculate_bh_loop_plot", &calculate_bh_loop_plot);
+    function("plot_bh_loop", &plot_bh_loop);
+    function("plot_bh_loop_animation", &plot_bh_loop_animation);
+    function("plot_bh_waveform_animation", &plot_bh_waveform_animation);
+    function("calculate_fit_problems", &calculate_fit_problems);
+    function("calculate_manufacturability_report", &calculate_manufacturability_report);
+    function("plot_thermal_circuit", &plot_thermal_circuit);
+    function("calculate_thermal_circuit", &calculate_thermal_circuit);
+    function("get_winding_losses_model_sets", &get_winding_losses_model_sets);
     function("plot_wire_losses", &plot_wire_losses);
     function("plot_wire", &plot_wire);
     function("set_interlayer_insulation", &set_interlayer_insulation);
