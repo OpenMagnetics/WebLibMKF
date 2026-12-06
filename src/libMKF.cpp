@@ -5936,6 +5936,8 @@ std::string get_settings() {
             std::string(magic_enum::enum_name(OpenMagnetics::Settings::GetInstance().get_winding_losses_model_set()));
         // ABT #2748 (F-7-51): whether the circuit-simulator export carries the core's saturation (flux-linkage curve).
         settingsJson["circuitSimulatorIncludeSaturation"] = OpenMagnetics::Settings::GetInstance().get_circuit_simulator_include_saturation();
+        // ABT #2747 (P8): the Painter draws the whole cross-section (the -x half too) also with ideal winding.
+        settingsJson["painterWholeSection"] = OpenMagnetics::Settings::GetInstance().get_painter_whole_section();
 
         return settingsJson.dump(4);
     }
@@ -6101,6 +6103,10 @@ void set_settings(std::string settingsString) {
     }
     if (settingsJson.contains("circuitSimulatorIncludeSaturation")) {
         OpenMagnetics::Settings::GetInstance().set_circuit_simulator_include_saturation(settingsJson["circuitSimulatorIncludeSaturation"].get<bool>());
+    }
+    // ABT #2747 (P8): guarded like the keys above (older settings objects lack it).
+    if (settingsJson.contains("painterWholeSection")) {
+        OpenMagnetics::Settings::GetInstance().set_painter_whole_section(settingsJson["painterWholeSection"].get<bool>());
     }
 }
 void reset_settings(std::string settingsString) {
