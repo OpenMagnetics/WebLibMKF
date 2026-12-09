@@ -2258,6 +2258,23 @@ bool check_requirement(std::string requirementString, double value){
 }
 
 void process_coil_configuration(OpenMagnetics::Coil& coil, json configuration, std::optional<size_t> repetitions = std::nullopt, std::optional<std::vector<double>> proportionPerWinding = std::nullopt, std::optional<std::vector<size_t>> pattern = std::nullopt) {
+    // Forced layer counts (ABT #2899): section name -> the number of layers that section is wound in.
+    // A section not named keeps the count the wind chooses. Set before any wind below, so the sections
+    // wind_by_sections builds already carry them. MKF refuses a count that does not fit with
+    // COIL_FORCED_LAYERS_DO_NOT_FIT (206), and a drawn section grown over another with
+    // COIL_FORCED_LAYERS_OVERLAP_SECTION (207).
+    if (configuration.contains("_numberLayers")) {
+        const auto& numberLayers = configuration["_numberLayers"];
+        if (!numberLayers.is_object()) {
+            throw std::invalid_argument("_numberLayers must map section names to layer counts, got " + numberLayers.dump());
+        }
+        for (const auto& [sectionName, count] : numberLayers.items()) {
+            if (!count.is_number_unsigned()) {
+                throw std::invalid_argument("_numberLayers of section '" + sectionName + "' must be a whole number of layers, got " + count.dump());
+            }
+            coil.set_number_layers(count.get<size_t>(), sectionName);
+        }
+    }
     if (repetitions && proportionPerWinding && pattern) {
         if (configuration["_layersOrientation"].is_object()) {
             auto layersOrientationPerSection = std::map<std::string, WindingOrientation>(configuration["_layersOrientation"]);
@@ -2688,8 +2705,6 @@ std::string wind_layers_and_turns_with_columns(std::string coilString, std::stri
         auto coilSectionsDescription = std::vector<Section>(coilJson["sectionsDescription"]);
         OpenMagnetics::Coil coil;
 
-        process_coil_configuration(coil, coilString);
-
         coil.set_bobbin_from_json(coilJson["bobbin"]);
         coil.set_functional_description(winding);
         coil.set_sections_description(coilSectionsDescription);
@@ -2702,8 +2717,36 @@ std::string wind_layers_and_turns_with_columns(std::string coilString, std::stri
             std::vector<ColumnElement> coreColumns = json::parse(coreColumnsString);
             coil.set_core_columns(coreColumns);
         }
+        // The coil's configuration keys (_numberLayers, _turnsAlignment, _layersOrientation, ...), parsed: passing
+        // the raw string built a JSON string value whose contains() is always false, so the re-flow ignored them
+        // all (ABT #2899 needs _numberLayers here). Applied after the coil is set up, as wind_impl does.
+        process_coil_configuration(coil, coilJson);
 
-        if (!coil.rewind_layers_and_turns()) {
+        // The drawn rectangles of the winding studio ({name: {coordinates, dimensions}}), when the caller
+        // states them: the re-flow then goes through MKF's apply_custom_section_rects, which keeps a forced
+        // layer count on a drawn rect, grows the rect to hold it, and refuses with
+        // COIL_FORCED_LAYERS_OVERLAP_SECTION (207) when the grown rect runs into another section
+        // (ABT #2899). Without them, the sections are re-flowed as given.
+        bool reflowed;
+        if (coilJson.contains("_customSectionRects") && !coilJson["_customSectionRects"].is_null()) {
+            const auto& rectsJson = coilJson["_customSectionRects"];
+            if (!rectsJson.is_object()) {
+                throw std::invalid_argument("_customSectionRects must map section names to {coordinates, dimensions}, got " + rectsJson.dump());
+            }
+            std::map<std::string, std::pair<std::vector<double>, std::vector<double>>> customSectionRects;
+            for (auto& [sectionName, rect] : rectsJson.items()) {
+                customSectionRects[sectionName] = {
+                    rect.at("coordinates").get<std::vector<double>>(),
+                    rect.at("dimensions").get<std::vector<double>>()};
+            }
+            coil.preload_custom_section_rects(customSectionRects);
+            reflowed = coil.apply_custom_section_rects();
+        }
+        else {
+            reflowed = coil.rewind_layers_and_turns();
+        }
+
+        if (!reflowed) {
             {
                 // ABT #930: name why the wind produced nothing — a bare "Turns not created"
                 // reads as a broken winder even when MKF is right to refuse the geometry.
