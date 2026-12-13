@@ -14,6 +14,7 @@
 #include "constructive_models/Coil.h"
 #include "constructive_models/NumberTurns.h"
 #include "constructive_models/CorePiece.h"
+#include "processors/CurrentSignConvention.h"
 #include "processors/MagneticSimulator.h"
 #include "processors/ResultsAnalyzer.h"
 #include "physical_models/WindingOhmicLosses.h"
@@ -70,6 +71,24 @@ void repeat_converter_waveforms_periods(json& converterWaveforms, size_t numberO
 using ordered_json = nlohmann::ordered_json;
 
 // Forward declarations for new converter processing functions
+
+// ABT #3527. An operating point that breaks the MAS current-sign convention is the one refusal the web acts on: it
+// offers to invert the current of the windings concerned. It is answered with MKF's typed fields for it
+// (current_sign_convention_error_to_json: code, operatingPointIndex, windingIndices) in the envelope Kirchhoff answers
+// with (Kirchhoff src/ApiError.hpp): "Exception: " and {"error":{"code","codeNumber","message","data"}}. The message is
+// what(), "[CODE] text", as in every other refusal; the web decides on code and data, never on it. operatingPointIndex is
+// null when the operating point was handed in alone: the web then has nothing to invert and shows the message.
+// Called after the try, on a copy of the exception: a catch handler that does more than that can trap in WASM (ABT #2542).
+std::string coded_refusal(const OpenMagnetics::CurrentSignConventionException& exc) {
+    const json fields = OpenMagnetics::current_sign_convention_error_to_json(exc);
+    json envelope;
+    envelope["error"] = {{"code", fields.at("code")},
+                         {"codeNumber", static_cast<int>(exc.code())},
+                         {"message", exc.what()},
+                         {"data", {{"operatingPointIndex", fields.at("operatingPointIndex")},
+                                   {"windingIndices", fields.at("windingIndices")}}}};
+    return "Exception: " + envelope.dump();
+}
 
 // ABT #2563, #2279: the wire calls need a current's harmonics, processed.rms and processed.effectiveFrequency.
 // Whatever the caller left out is computed from its waveform at the excitation's frequency; what the caller supplied
@@ -1947,6 +1966,97 @@ std::string calculate_basic_processed_data(std::string waveformString) {
     }
 }
 
+// ABT #3527: the calculation whose refusal is followed up; it decides which magnetizing inductance the check is made with.
+enum class CurrentSignCalculation {
+    SIMULATION,     // simulate: the magnetic's own inductance
+    COIL_ADVISER,   // calculate_advised_coil: the magnetic's turns, the required inductance
+    INPUTS_ADVISER  // the core and magnetic advisers: the required turns ratios and inductance; the magnetic is not read
+};
+
+// ABT #3527: every operating point whose currents break the MAS current-sign convention, as
+// [{"operatingPointIndex", "windingIndices"}], an empty array when there is none. A refusal names only the first one.
+// Operating points that follow the convention or cannot be assessed are not listed. Each one is judged as `calculation`
+// (a CurrentSignCalculation) judges it, so that inverting the currents listed here satisfies that calculation.
+std::string assess_current_sign_convention(std::string inputsString, std::string magneticString, std::string calculationString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        const auto calculation = magic_enum::enum_cast<CurrentSignCalculation>(calculationString);
+        if (!calculation) {
+            throw std::invalid_argument("assess_current_sign_convention: unknown calculation '" + calculationString + "'");
+        }
+        const OpenMagnetics::Inputs inputs(json::parse(inputsString));
+        const auto& operatingPoints = inputs.get_operating_points();
+
+        std::optional<OpenMagnetics::Coil> coil;
+        double magnetizingInductance = 0;
+        if (calculation.value() != CurrentSignCalculation::INPUTS_ADVISER) {
+            OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
+            coil = magnetic.get_coil();
+            if (calculation.value() == CurrentSignCalculation::SIMULATION) {
+                // As CurrentSignConvention::resolve_current_directions takes it: MKF's reluctance model, no bias.
+                magnetizingInductance = OpenMagnetics::resolve_dimensional_values(
+                    OpenMagnetics::MagnetizingInductance().calculate_inductance_from_number_turns_and_gapping(magnetic.get_core(), coil.value()).get_magnetizing_inductance());
+            }
+        }
+
+        json violations = json::array();
+        for (size_t operatingPointIndex = 0; operatingPointIndex < operatingPoints.size(); ++operatingPointIndex) {
+            std::vector<size_t> windingIndices;
+            if (calculation.value() == CurrentSignCalculation::SIMULATION) {
+                // Empty unless the verdict is VIOLATES_MAS.
+                windingIndices = OpenMagnetics::CurrentSignConvention::assess(operatingPoints[operatingPointIndex], coil.value(), magnetizingInductance).windingsReadIntoDot;
+            }
+            else {
+                // An adviser accepts a range of inductances, and assess() takes one: MKF's own check for the advisers
+                // covers the range, and stops at the first violation, so it is handed one operating point at a time.
+                OpenMagnetics::Inputs oneOperatingPoint(inputs);
+                oneOperatingPoint.set_operating_points({operatingPoints[operatingPointIndex]});
+                try {
+                    OpenMagnetics::CurrentSignConvention::check_adviser_inputs(oneOperatingPoint, coil);
+                }
+                catch (const OpenMagnetics::CurrentSignConventionException &exc) {
+                    windingIndices = exc.winding_indices();
+                }
+            }
+            if (!windingIndices.empty()) {
+                violations.push_back({{"operatingPointIndex", operatingPointIndex}, {"windingIndices", windingIndices}});
+            }
+        }
+        return violations.dump();
+    }
+    catch (const std::exception &exc) {
+        return "Exception: " + std::string{exc.what()};
+    }
+}
+
+// ABT #3527: the excitation with its current inverted (every sample changes sign), its harmonics and its processed data
+// calculated from the inverted waveform. Everything else in the excitation is returned as given.
+// The inverted current is labelled CUSTOM. A label is enough to redraw a waveform (create_waveform), and an inverted one
+// redrawn from the label its shape is guessed to have does not come out inverted: the guess does not say where in the
+// period the shape starts, so an inverted triangle is called triangular again and is redrawn as the one before.
+std::string invert_excitation_current(std::string excitationString) {
+    OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    try {
+        OperatingPointExcitation excitation(json::parse(excitationString));
+        auto inverted = OpenMagnetics::Inputs::get_excitation_with_proportional_current(excitation, -1);
+
+        auto current = inverted.get_current().value();
+        auto waveform = current.get_waveform().value();
+        waveform.set_ancillary_label(WaveformLabel::CUSTOM);
+        current.set_waveform(waveform);
+        auto sampledWaveform = OpenMagnetics::Inputs::calculate_sampled_waveform(waveform, excitation.get_frequency());
+        current.set_processed(OpenMagnetics::Inputs::calculate_processed_data(current, sampledWaveform, true));
+        inverted.set_current(current);
+
+        json result;
+        to_json(result, inverted);
+        return result.dump(4);
+    }
+    catch (const std::exception &exc) {
+        return "Exception: " + std::string{exc.what()};
+    }
+}
+
 std::string create_waveform(std::string processedString, double frequency) {
     OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
     try {
@@ -2916,6 +3026,7 @@ std::string simulate(std::string inputsString,
                      std::string magneticString,
                      std::string modelsData){
     OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    std::optional<OpenMagnetics::CurrentSignConventionException> signRefusal;
     try {
         OpenMagnetics::Magnetic magnetic(json::parse(magneticString));
         OpenMagnetics::Inputs inputs(json::parse(inputsString));
@@ -2964,9 +3075,13 @@ std::string simulate(std::string inputsString,
 
         return result.dump(4);
     }
+    catch (const OpenMagnetics::CurrentSignConventionException &exc) {
+        signRefusal.emplace(exc);
+    }
     catch (const std::exception &exc) {
         return "Exception: " + std::string{exc.what()};
     }
+    return coded_refusal(signRefusal.value());
 }
 
 
@@ -3494,6 +3609,7 @@ std::vector<double> get_maximum_dimensions(std::string magneticString){
 // ctx=nullptr means "public catalogs" (the classic behavior).
 std::string calculate_advised_cores_impl(std::string inputsString, std::string weightsString, int maximumNumberResults, std::string coreModeString,
                                          const OpenMagnetics::LibraryContext* ctx, const OpenMagnetics::AdviserConstraints& adviserConstraints){
+    std::optional<OpenMagnetics::CurrentSignConventionException> signRefusal;
     try {
         // Drain stale entries (and enable log capture on first use) so the
         // log returned with this run's results covers exactly this run.
@@ -3620,12 +3736,16 @@ std::string calculate_advised_cores_impl(std::string inputsString, std::string w
 
         return results.dump(4);
     }
+    catch (const OpenMagnetics::CurrentSignConventionException &exc) {
+        signRefusal.emplace(exc);
+    }
     catch (const std::exception &exc) {
         std::cerr << inputsString << std::endl;
         std::cerr << weightsString << std::endl;
         std::cerr << maximumNumberResults << std::endl;
         return "Exception: " + std::string{exc.what()};
     }
+    return coded_refusal(signRefusal.value());
 }
 
 std::string calculate_advised_cores(std::string inputsString, std::string weightsString, int maximumNumberResults, std::string coreModeString){
@@ -3672,6 +3792,7 @@ std::string calculate_advised_sections(std::string masString, std::string patter
 
 std::string calculate_advised_coil(std::string masString){
     OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    std::optional<OpenMagnetics::CurrentSignConventionException> signRefusal;
     try {
         // Log the raw input string for debugging
         std::cout << "=== INPUT_JSON_START ===" << std::endl;
@@ -3705,9 +3826,13 @@ std::string calculate_advised_coil(std::string masString){
             return "Exception: No coil found";
         }
     }
+    catch (const OpenMagnetics::CurrentSignConventionException &exc) {
+        signRefusal.emplace(exc);
+    }
     catch (const std::exception &exc) {
         return "Exception: " + std::string{exc.what()};
     }
+    return coded_refusal(signRefusal.value());
 }
 
 std::string calculate_advised_wires(std::string windingString,
@@ -3788,6 +3913,7 @@ std::string get_solid_insulation_requirements_for_wires(std::string inputsString
 // = public catalogs).
 std::string calculate_advised_magnetics_impl(std::string inputsString, std::string weightsString, int maximumNumberResults, std::string coreModeString,
                                              const OpenMagnetics::LibraryContext* ctx, const OpenMagnetics::AdviserConstraints& adviserConstraints){
+    std::optional<OpenMagnetics::CurrentSignConventionException> signRefusal;
     try {
         WEB_SCOPED_SETTING(coil_delimit_and_compact, true);
         OpenMagnetics::Inputs inputs(json::parse(inputsString));
@@ -3904,9 +4030,13 @@ std::string calculate_advised_magnetics_impl(std::string inputsString, std::stri
 
         return results.dump(4);
     }
+    catch (const OpenMagnetics::CurrentSignConventionException &exc) {
+        signRefusal.emplace(exc);
+    }
     catch (const std::exception &exc) {
         return "Exception: " + std::string{exc.what()};
     }
+    return coded_refusal(signRefusal.value());
 }
 
 std::string calculate_advised_magnetics(std::string inputsString, std::string weightsString, int maximumNumberResults, std::string coreModeString){
@@ -3917,6 +4047,7 @@ std::string calculate_advised_magnetics(std::string inputsString, std::string we
 
 std::string calculate_advised_magnetics_from_catalog(std::string inputsString, std::string catalogString, int maximumNumberResults){
     OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    std::optional<OpenMagnetics::CurrentSignConventionException> signRefusal;
     try {
         WEB_SCOPED_SETTING(coil_delimit_and_compact, true);
         OpenMagnetics::Inputs inputs(json::parse(inputsString));
@@ -3952,16 +4083,21 @@ std::string calculate_advised_magnetics_from_catalog(std::string inputsString, s
 
         return results.dump(4);
     }
+    catch (const OpenMagnetics::CurrentSignConventionException &exc) {
+        signRefusal.emplace(exc);
+    }
     catch (const std::exception &exc) {
         std::cerr << inputsString << std::endl;
         std::cerr << catalogString << std::endl;
         std::cerr << maximumNumberResults << std::endl;
         return "Exception: " + std::string{exc.what()};
     }
+    return coded_refusal(signRefusal.value());
 }
 
 std::string calculate_advised_magnetics_from_cache(std::string inputsString, std::string filterFlowString, int maximumNumberResults){
     OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
+    std::optional<OpenMagnetics::CurrentSignConventionException> signRefusal;
     try {
         WEB_SCOPED_SETTING(coil_delimit_and_compact, true);
         OpenMagnetics::Inputs inputs(json::parse(inputsString));
@@ -4000,12 +4136,16 @@ std::string calculate_advised_magnetics_from_cache(std::string inputsString, std
 
         return results.dump(4);
     }
+    catch (const OpenMagnetics::CurrentSignConventionException &exc) {
+        signRefusal.emplace(exc);
+    }
     catch (const std::exception &exc) {
         std::cerr << inputsString << std::endl;
         std::cerr << filterFlowString << std::endl;
         std::cerr << maximumNumberResults << std::endl;
         return "Exception: " + std::string{exc.what()};
     }
+    return coded_refusal(signRefusal.value());
 }
 
 std::vector<std::string> get_available_core_filters(){
@@ -6544,6 +6684,8 @@ EMSCRIPTEN_BINDINGS(my_bindings) {
     function("calculate_rms_power", &calculate_rms_power);
     function("calculate_basic_processed_data", &calculate_basic_processed_data);
     function("create_waveform", &create_waveform);
+    function("invert_excitation_current", &invert_excitation_current);
+    function("assess_current_sign_convention", &assess_current_sign_convention);
     function("scale_waveform_time_to_frequency", &scale_waveform_time_to_frequency);
     function("scale_excitation_time_to_frequency", &scale_excitation_time_to_frequency);
     function("calculate_insulation", &calculate_insulation);
