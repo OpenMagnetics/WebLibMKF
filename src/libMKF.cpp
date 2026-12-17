@@ -445,6 +445,51 @@ std::string calculate_core_data(std::string coreDataString, bool includeMaterial
     }
 }
 
+// ABT #3611: the catalogue bobbins made for a core shape that place pins, processed, so the pin
+// screen can list them and draw their pins. The shape is compared after resolving aliases
+// (e.g. "ETD 39" and "ETD 39/20/13" are one shape). Bobbins of that shape without pins are counted,
+// so the screen can say how many the catalogue has but cannot place pins on.
+std::string get_catalogue_bobbins_with_pins(std::string shapeName) {
+    try {
+        const std::string wanted = OpenMagnetics::find_core_shape_by_name(shapeName).get_name().value();
+        json bobbins = json::array();
+        size_t withoutPins = 0;
+        for (const auto& name : OpenMagnetics::get_bobbin_names()) {
+            auto bobbin = OpenMagnetics::find_bobbin_by_name(name);
+            if (!bobbin.get_functional_description()) {
+                continue;
+            }
+            const auto shape = bobbin.get_functional_description()->get_shape();
+            if (shape != wanted) {
+                // A bobbin whose shape the core catalogue does not hold is another shape, not an error.
+                const auto resolved = OpenMagnetics::try_find_core_shape_by_name(shape);
+                if (!resolved || resolved->get_name().value() != wanted) {
+                    continue;
+                }
+            }
+            if (!bobbin.get_processed_description()) {
+                bobbin.process_data();
+            }
+            const auto pins = bobbin.get_processed_description()->get_pins();
+            if (!pins || pins->empty()) {
+                ++withoutPins;
+                continue;
+            }
+            json bobbinJson;
+            to_json(bobbinJson, static_cast<MAS::Bobbin>(bobbin));
+            bobbins.push_back(bobbinJson);
+        }
+        json result;
+        result["shape"] = wanted;
+        result["bobbins"] = bobbins;
+        result["bobbinsWithoutPins"] = withoutPins;
+        return result.dump();
+    }
+    catch (const std::exception &exc) {
+        return "Exception: " + std::string{exc.what()};
+    }
+}
+
 std::string calculate_bobbin_data(std::string magneticString){
     OpenMagnetics::LogOnceScope logOnceScope;  // one web call is one scope: an excitation's warning is logged once (ABT #2160)
     try {
@@ -6623,6 +6668,7 @@ EMSCRIPTEN_BINDINGS(my_bindings) {
     function("calculate_core_data", &calculate_core_data);
     function("get_tape_wound_fill_factor", &get_tape_wound_fill_factor);
     function("calculate_bobbin_data", &calculate_bobbin_data);
+    function("get_catalogue_bobbins_with_pins", &get_catalogue_bobbins_with_pins);
     function("get_wire_data", &get_wire_data);
     function("get_wire_data_by_name", &get_wire_data_by_name);
     function("get_wire_data_by_standard_name", &get_wire_data_by_standard_name);
