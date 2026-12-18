@@ -454,6 +454,7 @@ std::string get_catalogue_bobbins_with_pins(std::string shapeName) {
         const std::string wanted = OpenMagnetics::find_core_shape_by_name(shapeName).get_name().value();
         json bobbins = json::array();
         size_t withoutPins = 0;
+        json refused = json::array();
         for (const auto& name : OpenMagnetics::get_bobbin_names()) {
             auto bobbin = OpenMagnetics::find_bobbin_by_name(name);
             if (!bobbin.get_functional_description()) {
@@ -468,7 +469,14 @@ std::string get_catalogue_bobbins_with_pins(std::string shapeName) {
                 }
             }
             if (!bobbin.get_processed_description()) {
-                bobbin.process_data();
+                // A record MKF refuses to process is reported with its reason, not dropped.
+                try {
+                    bobbin.process_data();
+                }
+                catch (const std::exception &exc) {
+                    refused.push_back({{"name", name}, {"reason", std::string{exc.what()}}});
+                    continue;
+                }
             }
             const auto pins = bobbin.get_processed_description()->get_pins();
             if (!pins || pins->empty()) {
@@ -483,6 +491,102 @@ std::string get_catalogue_bobbins_with_pins(std::string shapeName) {
         result["shape"] = wanted;
         result["bobbins"] = bobbins;
         result["bobbinsWithoutPins"] = withoutPins;
+        result["bobbinsRefused"] = refused;
+        return result.dump();
+    }
+    catch (const std::exception &exc) {
+        return "Exception: " + std::string{exc.what()};
+    }
+}
+
+// ABT #3611: the pin screen's "My bobbin is not listed". The design's own bobbin gets rows of round
+// THT pins with the pitch, row distance and pin size the user typed; MKF places them (expand_pinout).
+// The pins start where MKF starts the pins of its own bobbins for this core family: the core's outer
+// face along the pin direction plus the catalogue rail standoff (synthesise_quick_bobbin_pinout),
+// which throws for a core family the catalogue has no pinned former of. Returns the bobbin.
+std::string add_pins_to_bobbin(std::string magneticString, int rows, int pinsPerRow, double pitch, double rowDistance,
+                               double pinDiameter, double pinLength, std::string orientationString) {
+    try {
+        const json magneticJson = json::parse(magneticString);
+        if (magneticJson.at("coil").at("bobbin").is_array()) {
+            throw std::invalid_argument("This design has one bobbin per core column; pins can be added only to a single bobbin");
+        }
+        OpenMagnetics::Magnetic magnetic(magneticJson);
+        // The MAS value ("vertical", "horizontal"); the generated parser throws on any other.
+        MAS::OrientationEnum orientation;
+        from_json(json(orientationString), orientation);
+        if (rows < 1 || pinsPerRow < 1) {
+            throw std::invalid_argument("A pinout needs at least one row of at least one pin");
+        }
+        if (!(pitch > 0) || !(pinDiameter > 0) || !(pinLength > 0) || (rows > 1 && !(rowDistance > 0))) {
+            throw std::invalid_argument("The pitch, the pin diameter, the pin length and (with two rows or more) the distance between rows must be above zero");
+        }
+        auto core = magnetic.get_core();
+        if (!core.get_processed_description()) {
+            core.process_data();
+        }
+        auto bobbin = magnetic.get_mutable_coil().resolve_bobbin();
+        if (!bobbin.get_processed_description()) {
+            throw std::invalid_argument("The design's bobbin has no processed description to add pins to");
+        }
+        MAS::Pin pinDescription;
+        pinDescription.set_shape(MAS::PinShape::ROUND);
+        pinDescription.set_type(MAS::PinDescriptionType::THT);
+        pinDescription.set_dimensions(std::vector<double>({pinDiameter, pinDiameter, pinLength}));
+        MAS::Pinout pinout;
+        pinout.set_number_pins(static_cast<int64_t>(rows) * pinsPerRow);
+        pinout.set_number_rows(rows);
+        pinout.set_number_pins_per_row(std::vector<int64_t>(rows, pinsPerRow));
+        pinout.set_pitch(pitch);
+        pinout.set_row_distance(rows > 1 ? rowDistance : 0.0);
+        pinout.set_pin_description(pinDescription);
+        const double railDistance = OpenMagnetics::Bobbin::synthesise_quick_bobbin_pinout(core, orientation).pinRailDistance;
+        auto processed = bobbin.get_processed_description().value();
+        processed.set_pins(OpenMagnetics::Bobbin::expand_pinout(pinout, orientation, railDistance));
+        bobbin.set_processed_description(processed);
+        json result;
+        to_json(result, static_cast<MAS::Bobbin>(bobbin));
+        return result.dump();
+    }
+    catch (const std::exception &exc) {
+        return "Exception: " + std::string{exc.what()};
+    }
+}
+
+// ABT #3611: the pin screen's "Assign in the usual order". Every winding end loses the pin the design
+// named and MKF assigns them all again (Coil::assign_pins: rows by isolation side, creepage checked
+// against the inputs when the MAS has them). Returns the coil's functionalDescription.
+std::string assign_pins_in_usual_order(std::string masString) {
+    try {
+        const json mas = json::parse(masString);
+        OpenMagnetics::Magnetic magnetic(mas.at("magnetic"));
+        auto& coil = magnetic.get_mutable_coil();
+        auto windings = coil.get_functional_description();
+        for (auto& winding : windings) {
+            if (!winding.get_connections()) {
+                continue;
+            }
+            auto connections = winding.get_connections().value();
+            for (auto& connection : connections) {
+                connection.set_pin_name(std::nullopt);
+            }
+            winding.set_connections(connections);
+        }
+        coil.set_functional_description(windings);
+        if (mas.contains("inputs") && !mas.at("inputs").is_null()) {
+            coil.set_inputs(OpenMagnetics::Inputs(mas.at("inputs")));
+        }
+        auto core = magnetic.get_core();
+        if (!core.get_processed_description()) {
+            core.process_data();
+        }
+        const auto bobbin = coil.resolve_bobbin();
+        const auto assignment = coil.assign_pins(bobbin, core);
+        if (assignment.skipped) {
+            throw std::invalid_argument("No pins were assigned: " + assignment.skippedReason);
+        }
+        json result;
+        to_json(result, coil.get_functional_description());
         return result.dump();
     }
     catch (const std::exception &exc) {
@@ -6669,6 +6773,8 @@ EMSCRIPTEN_BINDINGS(my_bindings) {
     function("get_tape_wound_fill_factor", &get_tape_wound_fill_factor);
     function("calculate_bobbin_data", &calculate_bobbin_data);
     function("get_catalogue_bobbins_with_pins", &get_catalogue_bobbins_with_pins);
+    function("add_pins_to_bobbin", &add_pins_to_bobbin);
+    function("assign_pins_in_usual_order", &assign_pins_in_usual_order);
     function("get_wire_data", &get_wire_data);
     function("get_wire_data_by_name", &get_wire_data_by_name);
     function("get_wire_data_by_standard_name", &get_wire_data_by_standard_name);
