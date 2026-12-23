@@ -5553,25 +5553,18 @@ std::string plot_wire_losses(std::string magneticString, std::string operatingPo
         // Paint turns with margins/layers
         painter.paint_coil_turns(magnetic);
         // Then paint wire losses on top
-        try {
-            painter.paint_wire_losses(magnetic, std::nullopt, operatingPoint);
-        } catch (const std::exception& e) {
-            // Wire losses already painted via coil_turns fallback
-        }
+        // Losses that cannot be calculated end in the reason, never in a drawing of plain copper under this name (ABT #2713).
+        painter.paint_wire_losses(magnetic, std::nullopt, operatingPoint);
         auto result = painter.export_svg();
         return result;
     }
-    catch(const std::runtime_error& re)
-    {
-        return re.what();
-    }
     catch(const std::exception& ex)
     {
-        return ex.what();
+        return "Exception: " + std::string{ex.what()};
     }
     catch(...)
     {
-        return "Unknown failure occurred. Possible memory corruption";
+        return "Exception: Unknown failure occurred. Possible memory corruption";
     }
 }
 
@@ -6270,6 +6263,9 @@ std::string get_settings() {
         settingsJson["circuitSimulatorIncludeSaturation"] = OpenMagnetics::Settings::GetInstance().get_circuit_simulator_include_saturation();
         // ABT #2747 (P8): the Painter draws the whole cross-section (the -x half too) also with ideal winding.
         settingsJson["painterWholeSection"] = OpenMagnetics::Settings::GetInstance().get_painter_whole_section();
+        // ABT #2713: a colour bar, with its quantity and units, beside the field and wire loss drawings.
+        settingsJson["painterShowColorBar"] = OpenMagnetics::Settings::GetInstance().get_painter_show_color_bar();
+        settingsJson["painterColorText"] = OpenMagnetics::Settings::GetInstance().get_painter_color_text();
 
         return settingsJson.dump(4);
     }
@@ -6439,6 +6435,12 @@ void set_settings(std::string settingsString) {
     // ABT #2747 (P8): guarded like the keys above (older settings objects lack it).
     if (settingsJson.contains("painterWholeSection")) {
         OpenMagnetics::Settings::GetInstance().set_painter_whole_section(settingsJson["painterWholeSection"].get<bool>());
+    }
+    if (settingsJson.contains("painterShowColorBar")) {
+        OpenMagnetics::Settings::GetInstance().set_painter_show_color_bar(settingsJson["painterShowColorBar"].get<bool>());
+    }
+    if (settingsJson.contains("painterColorText")) {
+        OpenMagnetics::Settings::GetInstance().set_painter_color_text(settingsJson["painterColorText"].get<std::string>());
     }
 }
 void reset_settings(std::string settingsString) {
